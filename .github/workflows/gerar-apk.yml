@@ -1,0 +1,238 @@
+name: Gerar app
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Montar o app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.leitor.html">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Leitor HTML" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+                  android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.VIEW"/>
+                  <action android:name="android.intent.action.SEND"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <data android:mimeType="text/html"/>
+                  <data android:mimeType="application/xhtml+xml"/>
+                  <data android:mimeType="text/plain"/>
+                  <data android:mimeType="application/octet-stream"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > MainActivity.java <<'EOF'
+          package com.leitor.html;
+          import android.app.*;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.util.Base64;
+          import android.webkit.*;
+          import android.widget.*;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+            WebView web;
+            ValueCallback<Uri[]> escolha;
+            byte[] paraSalvar;
+            String tipoSalvar;
+            static final String BASE = "https://app.local/";
+            static final String SCRIPT = "<script>(function(){"
+              + "function pega(a){if(!a.hasAttribute('download')||!/^(blob|data):/.test(a.href))return false;"
+              + "var n=a.download||'arquivo.html';fetch(a.href).then(function(r){return r.blob()}).then(function(b){"
+              + "var f=new FileReader();f.onload=function(){App.salvar(n,b.type,f.result.split(',')[1]||'')};f.readAsDataURL(b)});return true}"
+              + "var c=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){if(!pega(this))c.call(this)};"
+              + "var d=HTMLAnchorElement.prototype.dispatchEvent;HTMLAnchorElement.prototype.dispatchEvent=function(e){"
+              + "if(e.type=='click'&&pega(this))return true;return d.call(this,e)};"
+              + "document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a');"
+              + "if(a&&pega(a))e.preventDefault()},true)})()</script>";
+
+            File atual() { return new File(getFilesDir(), "atual.html"); }
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout tela = new LinearLayout(this);
+              tela.setOrientation(LinearLayout.VERTICAL);
+              LinearLayout barra = new LinearLayout(this);
+              Button abrir = new Button(this);
+              abrir.setText("Abrir arquivo");
+              abrir.setOnClickListener(v -> {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                startActivityForResult(i, 1);
+              });
+              Button salvar = new Button(this);
+              salvar.setText("Salvar cópia");
+              salvar.setOnClickListener(v -> {
+                try { pedirSalvar(getSharedPreferences("p", 0).getString("nome", "pagina.html"), "text/html", ler(new FileInputStream(atual()))); }
+                catch (Exception e) { aviso("Nenhum arquivo aberto"); }
+              });
+              barra.addView(abrir, new LinearLayout.LayoutParams(0, -2, 1));
+              barra.addView(salvar, new LinearLayout.LayoutParams(0, -2, 1));
+              web = new WebView(this);
+              tela.addView(barra);
+              tela.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+              setContentView(tela);
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setUseWideViewPort(true);
+              s.setLoadWithOverviewMode(true);
+              s.setBuiltInZoomControls(true);
+              s.setDisplayZoomControls(false);
+              web.addJavascriptInterface(this, "App");
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override public boolean onShowFileChooser(WebView w, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (escolha != null) escolha.onReceiveValue(null);
+                  escolha = cb;
+                  Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                  startActivityForResult(i, 2);
+                  return true;
+                }
+              });
+              web.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest r) {
+                  if (!r.getUrl().toString().startsWith(BASE)) return null;
+                  try {
+                    String h = new String(ler(new FileInputStream(atual())), "ISO-8859-1");
+                    java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)<head(\\s[^>]*)?>").matcher(h);
+                    if (!m.find()) { m = java.util.regex.Pattern.compile("(?i)<!doctype[^>]*>").matcher(h); if (!m.find()) m = null; }
+                    int p = m == null ? 0 : m.end();
+                    h = h.substring(0, p) + SCRIPT + h.substring(p);
+                    return new WebResourceResponse("text/html", "UTF-8", new ByteArrayInputStream(h.getBytes("ISO-8859-1")));
+                  } catch (Exception e) { return null; }
+                }
+                @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) {
+                  if (r.getUrl().toString().startsWith(BASE)) return false;
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (Exception e) {}
+                  return true;
+                }
+              });
+              if (!receber(getIntent()) && atual().exists()) mostrar();
+            }
+
+            @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); receber(i); }
+
+            boolean receber(Intent i) {
+              String a = i.getAction();
+              if (Intent.ACTION_VIEW.equals(a)) return abrir(i.getData());
+              if (Intent.ACTION_SEND.equals(a)) {
+                Uri u = i.getParcelableExtra(Intent.EXTRA_STREAM);
+                if (u != null) return abrir(u);
+                String t = i.getStringExtra(Intent.EXTRA_TEXT);
+                if (t != null) try { guardar(t.getBytes("UTF-8"), "pagina.html"); return true; } catch (Exception e) {}
+              }
+              return false;
+            }
+
+            boolean abrir(Uri u) {
+              try {
+                String nome = "pagina.html";
+                try (android.database.Cursor c = getContentResolver().query(u, null, null, null, null)) {
+                  if (c != null && c.moveToFirst()) {
+                    int k = c.getColumnIndex("_display_name");
+                    if (k >= 0 && c.getString(k) != null) nome = c.getString(k);
+                  }
+                } catch (Exception e) {}
+                guardar(ler(getContentResolver().openInputStream(u)), nome);
+                return true;
+              } catch (Exception e) { aviso("Não consegui abrir o arquivo"); return false; }
+            }
+
+            void guardar(byte[] d, String nome) throws IOException {
+              try (FileOutputStream o = new FileOutputStream(atual())) { o.write(d); }
+              getSharedPreferences("p", 0).edit().putString("nome", nome).apply();
+              mostrar();
+            }
+
+            void mostrar() {
+              String nome = getSharedPreferences("p", 0).getString("nome", "pagina.html");
+              web.clearHistory();
+              web.loadUrl(BASE + Uri.encode(nome));
+            }
+
+            static byte[] ler(InputStream in) throws IOException {
+              try (InputStream x = in; ByteArrayOutputStream o = new ByteArrayOutputStream()) {
+                byte[] b = new byte[8192];
+                for (int n; (n = x.read(b)) > 0; ) o.write(b, 0, n);
+                return o.toByteArray();
+              }
+            }
+
+            void aviso(String t) { Toast.makeText(this, t, Toast.LENGTH_LONG).show(); }
+
+            @JavascriptInterface public void salvar(final String nome, final String tipo, final String b64) {
+              runOnUiThread(() -> pedirSalvar(nome, tipo, Base64.decode(b64, Base64.DEFAULT)));
+            }
+
+            void pedirSalvar(String nome, String tipo, byte[] d) {
+              paraSalvar = d;
+              tipoSalvar = tipo == null || tipo.isEmpty() ? "application/octet-stream" : tipo.split(";")[0];
+              Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+              i.addCategory(Intent.CATEGORY_OPENABLE);
+              i.setType(tipoSalvar);
+              i.putExtra(Intent.EXTRA_TITLE, nome);
+              startActivityForResult(i, 3);
+            }
+
+            @Override protected void onActivityResult(int req, int res, Intent i) {
+              Uri u = res == RESULT_OK && i != null ? i.getData() : null;
+              if (req == 1 && u != null) abrir(u);
+              if (req == 2 && escolha != null) {
+                Uri[] r = null;
+                if (res == RESULT_OK && i != null && i.getClipData() != null) {
+                  r = new Uri[i.getClipData().getItemCount()];
+                  for (int k = 0; k < r.length; k++) r[k] = i.getClipData().getItemAt(k).getUri();
+                } else if (u != null) r = new Uri[]{u};
+                escolha.onReceiveValue(r);
+                escolha = null;
+              }
+              if (req == 3 && u != null && paraSalvar != null) {
+                try (OutputStream o = getContentResolver().openOutputStream(u)) { o.write(paraSalvar); }
+                catch (Exception e) { aviso("Erro ao salvar"); return; }
+                new AlertDialog.Builder(this).setMessage("Arquivo salvo. Compartilhar agora?")
+                  .setPositiveButton("Compartilhar", (d, w) -> {
+                    Intent s = new Intent(Intent.ACTION_SEND);
+                    s.setType(tipoSalvar);
+                    s.putExtra(Intent.EXTRA_STREAM, u);
+                    s.setClipData(ClipData.newRawUri("", u));
+                    s.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(s, "Compartilhar"));
+                  }).setNegativeButton("Não", null).show();
+              }
+            }
+
+            @Override public void onBackPressed() {
+              if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+            }
+          }
+          EOF
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -1)/android.jar
+          $BT/aapt2 link -o base.apk -I $JAR --manifest AndroidManifest.xml --min-sdk-version 24 --target-sdk-version 34 --version-code $GITHUB_RUN_NUMBER --version-name 1.0
+          mkdir obj
+          javac -source 8 -target 8 -encoding UTF-8 -classpath $JAR -d obj MainActivity.java
+          $BT/d8 --min-api 24 --lib $JAR --output . obj/com/leitor/html/*.class
+          zip -j base.apk classes.dex
+          $BT/zipalign -f 4 base.apk alinhado.apk
+          keytool -genkeypair -keystore k.jks -storepass 123456 -keypass 123456 -alias a -keyalg RSA -validity 10000 -dname CN=app
+          $BT/apksigner sign --ks k.jks --ks-pass pass:123456 --out LeitorHTML.apk alinhado.apk
+          gh release create v$GITHUB_RUN_NUMBER LeitorHTML.apk -R $GITHUB_REPOSITORY -t "Leitor HTML"
